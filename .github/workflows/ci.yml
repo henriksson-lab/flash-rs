@@ -23,5 +23,5 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable build --release --locked
-      - run: cargo +stable test --release --locked
+      - run: cargo +stable build --features cli --release --locked
+      - run: cargo +stable test --features cli --release --locked

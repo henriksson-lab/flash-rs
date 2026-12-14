@@ -13,7 +13,9 @@ pub mod read_util;
 pub mod util;
 pub mod util_h;
 
-pub use combine_reads::combine_reads;
+pub use combine_reads::{combine_reads, stitch_pair, stitch_pair_into};
 pub use combine_reads_h::{CombineParams, CombineStatus};
-pub use driver::{run, run_cli, FlashStats, Options};
+#[cfg(feature = "cli")]
+pub use driver::run_cli;
+pub use driver::{run, FlashStats, Options};
 pub use read::Read;

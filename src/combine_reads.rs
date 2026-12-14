@@ -236,6 +236,37 @@ pub fn combine_reads(
     status
 }
 
+/// Merge an input pair in its original orientation, including the output tag.
+/// Both input records use numeric Phred scores as described by [`Read`].
+pub fn stitch_pair(first: &Read, second: &Read, params: &CombineParams) -> Option<Read> {
+    let mut reversed = Read::default();
+    let mut merged = Read::default();
+    (stitch_pair_into(first, second, &mut reversed, &mut merged, params)
+        != CombineStatus::NotCombined)
+        .then_some(merged)
+}
+
+/// Merge a pair using reusable scratch and output buffers. On a failed overlap
+/// the previous output is retained.
+pub fn stitch_pair_into(
+    first: &Read,
+    second: &Read,
+    reversed: &mut Read,
+    merged: &mut Read,
+    params: &CombineParams,
+) -> CombineStatus {
+    reversed.seq.clear();
+    reversed.qual.clear();
+    reversed.seq.extend_from_slice(&second.seq);
+    reversed.qual.extend_from_slice(&second.qual);
+    crate::read_util::reverse_complement(reversed);
+    let status = combine_reads(first, reversed, merged, params);
+    if status != CombineStatus::NotCombined {
+        crate::read_util::get_combined_tag(first, second, merged);
+    }
+    status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

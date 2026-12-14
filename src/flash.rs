@@ -3,8 +3,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, BufWriter, Write};
+#[cfg(feature = "cli")]
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -17,6 +20,7 @@ use crate::read_queue::{start_readers_and_writers, ReadIoHandle, Streams};
 use crate::read_queue_h::ReadSet;
 use crate::read_util::{get_combined_tag, reverse_complement};
 use crate::util::{get_default_num_threads, mkdir_p, Logger};
+#[cfg(feature = "cli")]
 use crate::util_h::PAGER;
 
 const VERSION_STR: &str = "v1.2.11";
@@ -573,6 +577,7 @@ fn print_stats(stats: &FlashStats, allow_outies: bool, log: &Logger) {
     log.info(" ");
 }
 
+#[cfg(feature = "cli")]
 fn usage(argv0: &OsStr) {
     print!("{}", include_str!("help.txt"));
     if io::stdout().is_terminal() {
@@ -583,32 +588,38 @@ fn usage(argv0: &OsStr) {
     }
 }
 
+#[cfg(feature = "cli")]
 fn usage_short(argv0: &OsStr) {
     eprintln!("Usage: flash [OPTIONS] MATES_1.FASTQ MATES_2.FASTQ\nRun `{} --help | {PAGER}' for more information.", argv0.to_string_lossy());
 }
 
+#[cfg(feature = "cli")]
 fn version() {
     print!("{}", include_str!("version.txt"));
 }
 
 #[derive(Debug)]
+#[cfg(feature = "cli")]
 enum ArgError {
     Usage(String),
     Invalid(io::Error),
 }
 
+#[cfg(feature = "cli")]
 impl From<io::Error> for ArgError {
     fn from(error: io::Error) -> Self {
         Self::Invalid(error)
     }
 }
 
+#[cfg(feature = "cli")]
 enum Action {
     Help,
     Version,
     Run(Box<Options>),
 }
 
+#[cfg(feature = "cli")]
 const LONG_OPTIONS: &[(&str, char, bool)] = &[
     ("min-overlap", 'm', true),
     ("max-overlap", 'M', true),
@@ -638,12 +649,14 @@ const LONG_OPTIONS: &[(&str, char, bool)] = &[
     ("version", 'v', false),
 ];
 
+#[cfg(feature = "cli")]
 fn argument_bytes(bytes: &[u8]) -> &OsStr {
     // All callers pass an original encoded argument or split it adjacent to an
     // ASCII delimiter or flag. Such substrings preserve the OsStr encoding.
     unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
 }
 
+#[cfg(feature = "cli")]
 struct Opts<'a> {
     args: std::slice::Iter<'a, OsString>,
     short: &'a [u8],
@@ -651,6 +664,7 @@ struct Opts<'a> {
     stop: bool,
 }
 
+#[cfg(feature = "cli")]
 impl<'a> Opts<'a> {
     fn get_opt(&mut self) -> Result<Option<(char, Option<&'a OsStr>)>, ArgError> {
         loop {
@@ -729,6 +743,7 @@ impl<'a> Opts<'a> {
     }
 }
 
+#[cfg(feature = "cli")]
 fn parse_number<T: std::str::FromStr>(input: &OsStr, message: &str) -> io::Result<T> {
     input
         .to_str()
@@ -736,6 +751,7 @@ fn parse_number<T: std::str::FromStr>(input: &OsStr, message: &str) -> io::Resul
         .ok_or_else(|| input_error(message))
 }
 
+#[cfg(feature = "cli")]
 fn positive(value: &OsStr, message: &str) -> io::Result<usize> {
     let n: i32 = parse_number(value, message)?;
     if n > 0 {
@@ -745,6 +761,7 @@ fn positive(value: &OsStr, message: &str) -> io::Result<usize> {
     }
 }
 
+#[cfg(feature = "cli")]
 fn output_suffix(value: &OsStr) -> OsString {
     let mut suffix = OsString::new();
     if !value.is_empty() {
@@ -754,6 +771,7 @@ fn output_suffix(value: &OsStr) -> OsString {
     suffix
 }
 
+#[cfg(feature = "cli")]
 fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
     let mut opts = Opts {
         args: args.iter(),
@@ -911,6 +929,7 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
     Ok(Action::Run(Box::new(options)))
 }
 
+#[cfg(feature = "cli")]
 pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let argv0 = args.next().unwrap_or_else(|| "flash".into());

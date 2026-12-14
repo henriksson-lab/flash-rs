@@ -23,7 +23,7 @@ runs can write those pairs in a different order. [Shovill fixture results](https
 ## Build and run
 
 ```sh
-cargo build --release --locked
+cargo build --features cli --release --locked
 target/release/flash -m 20 -M 150 -d corrected -o flash -z -t 4 R1.fq.gz R2.fq.gz
 ```
 
@@ -78,7 +78,7 @@ The combiner keeps separate batches for recycled input reads, uncombined mates, 
 ```sh
 git clone --branch v1.2.11 --depth 1 https://github.com/ebiggers/flash.git /tmp/flash-v1.2.11
 make -C /tmp/flash-v1.2.11
-cargo build --release --locked
+cargo build --features cli --release --locked
 python3 tests/upstream_conformance.py /tmp/flash-v1.2.11/flash target/release/flash
 ```
 
