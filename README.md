@@ -1,6 +1,26 @@
-# FLASH in Rust
+# flash-rs
 
-This crate ports [FLASH v1.2.11](https://github.com/ebiggers/flash/tree/304e456baea2696e85b866752dd10984668f603d) at revision `304e456baea2696e85b866752dd10984668f603d`. It builds the `flash` executable and the `flash` library. Its manifest has its own dependencies and can be packaged independently.
+A Rust translation of [FLASH v1.2.11](https://github.com/ebiggers/flash/tree/304e456baea2696e85b866752dd10984668f603d)
+(`304e456`) for stitching overlapping paired-end reads. The package provides
+the `flash` executable and library.
+
+* 2026-12-13 — Moved out of the Shovill workspace into a standalone Cargo package.
+
+## About this translation
+
+This experimental, LLM-assisted port aims to reproduce FLASH’s overlap
+scoring, consensus, and output conventions. The library exposes the merge
+routine for callers that already have read pairs in memory. Please report
+discrepancies with the upstream version, options, and a small input pair.
+[Henriksson Lab’s Rust translation notes](https://github.com/henriksson-lab/rustification)
+
+## Verification snapshot
+
+On Shovill’s 25× SKESA fixture, the C and Rust executables emitted the same
+merged record and the same 13,736 unmerged pairs after decompression. Parallel
+runs can write those pairs in a different order. [Shovill fixture results](https://github.com/henriksson-lab/shovill-rs#verification-snapshot)
+
+## Build and run
 
 ```sh
 cargo build --release --locked
@@ -53,8 +73,6 @@ The combiner keeps separate batches for recycled input reads, uncombined mates, 
 
 `src/lib.rs` and `src/bin/flash.rs` are Cargo entry points.
 
-Copyright (C) 2012 Tanja Magoc. Copyright (C) 2012, 2013, 2014 Eric Biggers. Released under the GNU GPL version 3 or later and distributed with the upstream `COPYING` file.
-
 ## Verify against upstream
 
 ```sh
@@ -63,3 +81,7 @@ make -C /tmp/flash-v1.2.11
 cargo build --release --locked
 python3 tests/upstream_conformance.py /tmp/flash-v1.2.11/flash target/release/flash
 ```
+
+## License
+
+Copyright (C) 2012 Tanja Magoc. Copyright (C) 2012, 2013, 2014 Eric Biggers. Released under the GNU GPL version 3 or later and distributed with the upstream [COPYING](COPYING) file.
