@@ -14,12 +14,6 @@ routine for callers that already have read pairs in memory. Please report
 discrepancies with the upstream version, options, and a small input pair.
 [Henriksson Lab’s Rust translation notes](https://github.com/henriksson-lab/rustification)
 
-## Verification snapshot
-
-On Shovill’s 25× SKESA fixture, the C and Rust executables emitted the same
-merged record and the same 13,736 unmerged pairs after decompression. Parallel
-runs can write those pairs in a different order. [Shovill fixture results](https://github.com/henriksson-lab/shovill-rs#verification-snapshot)
-
 ## Build and run
 
 ```sh
@@ -73,14 +67,18 @@ The combiner keeps separate batches for recycled input reads, uncombined mates, 
 
 `src/lib.rs` and `src/bin/flash.rs` are Cargo entry points.
 
-## Verify against upstream
+## Verification
 
-```sh
-git clone --branch v1.2.11 --depth 1 https://github.com/ebiggers/flash.git /tmp/flash-v1.2.11
-make -C /tmp/flash-v1.2.11
-cargo build --features cli --release --locked
-python3 tests/upstream_conformance.py /tmp/flash-v1.2.11/flash target/release/flash
-```
+[Tests and upstream comparisons](VERIFICATION.md)
+
+## Citing
+
+> Magoč T and Salzberg SL. FLASH: Fast length adjustment of short reads to
+> improve genome assemblies. *Bioinformatics* 27(21), 2957–2963 (2011).
+> [doi.org/10.1093/bioinformatics/btr507](https://doi.org/10.1093/bioinformatics/btr507)
+
+When using the Rust port, also cite its repository and the release or Git
+commit you ran. [flash-rs repository](https://github.com/henriksson-lab/flash-rs)
 
 ## License
 
