@@ -5,7 +5,7 @@ edition = "2021"
 autobins = false
 license = "GPL-3.0-or-later"
 description = "Rust port of FLASH (Fast Length Adjustment of SHort reads)"
-repository = "https://github.com/henriksson-lab/flash-rs"
+repository = "https://github.com/henriksson-lab/flash-fastq-rs"
 
 [lib]
 name = "flash"

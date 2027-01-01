@@ -122,7 +122,7 @@ See [tests and upstream comparisons](VERIFICATION.md),
 > [doi.org/10.1093/bioinformatics/btr507](https://doi.org/10.1093/bioinformatics/btr507)
 
 When using the Rust port, also cite its repository and the release or Git
-commit you ran. [flash-rs repository](https://github.com/henriksson-lab/flash-rs)
+commit you ran. [flash-fastq-rs repository](https://github.com/henriksson-lab/flash-fastq-rs)
 
 ## License
 
