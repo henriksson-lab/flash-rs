@@ -6,7 +6,7 @@
 - Not covered: third-party compression programs, upstream platform-specific builds outside Linux
 
 ### FLASH-B001: Output filenames enter the compressor shell command
-- Type: injection
+- Type: injection (CWE-78)
 - Effect: wrong-result
 - Trigger: option
 - Input: option
