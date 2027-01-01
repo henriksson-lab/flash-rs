@@ -1,7 +1,7 @@
-# flash-rs
+# flash-fastq-rs
 
 A Rust translation of [FLASH v1.2.11](https://github.com/ebiggers/flash/tree/304e456baea2696e85b866752dd10984668f603d)
-(`304e456`) for stitching overlapping paired-end reads. The package provides
+(`304e456`) for stitching overlapping paired-end reads. The `flash-fastq-rs` package provides
 the `flash` executable and library.
 
 * 2027-01-01 — Hardened input parsing, quality scoring, worker startup and file handling. The crate version moves from 1.2.11 to 0.2.12 to follow the translation series. The CLI continues to identify the upstream algorithm as FLASH v1.2.11.

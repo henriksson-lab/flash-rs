@@ -1,5 +1,5 @@
 [package]
-name = "flash-rs"
+name = "flash-fastq-rs"
 version = "0.2.12"
 edition = "2021"
 autobins = false
