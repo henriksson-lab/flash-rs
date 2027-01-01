@@ -95,7 +95,7 @@ pub fn clean_read(read: &mut Read, phred_offset: u8, name: &str, line_no: u64) -
 
 pub fn clean_read_for_write(read: &mut Read, phred_offset: u8) {
     for quality in &mut read.qual {
-        *quality = quality.wrapping_add(phred_offset);
+        *quality = quality.saturating_add(phred_offset);
     }
 }
 

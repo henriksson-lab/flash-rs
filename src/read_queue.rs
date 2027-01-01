@@ -9,7 +9,7 @@ use crate::combine_reads_h::CombineParams;
 use crate::driver::{combiner_thread_proc, FlashStats};
 use crate::iostream::{InputStream, OutputStream};
 use crate::read::Read;
-use crate::read_io::{load_read, load_read_pair, write_read, write_read_pair};
+use crate::read_io::{load_read, load_record, write_read, write_read_pair, ReadKind};
 use crate::read_io_h::ReadFormatParams;
 use crate::read_queue_h::{
     OutputSet, ReadSet, BASE_READS_PER_READ_SET, PERTHREAD_READS_PER_READ_SET,
@@ -100,7 +100,10 @@ impl ReadIoHandle {
     }
 
     pub(crate) fn get_unprocessed_read_pairs(&self) -> io::Result<Option<(ReadSet, ReadSet)>> {
-        let queue = self.input.lock().unwrap();
+        let queue = self
+            .input
+            .lock()
+            .map_err(|_| io::Error::other("FLASH input queue poisoned"))?;
         match &*queue {
             InputQueues::Paired(pairs) => Ok(read_queue_get(pairs)),
             InputQueues::Separate(first, second) => {
@@ -135,7 +138,9 @@ impl ReadIoHandle {
             UncombinedQueues::Separate(queues) => {
                 // Both writers receive sets in the same order, even when
                 // multiple combiners publish concurrently.
-                let (queue_1, queue_2) = &*queues.lock().unwrap();
+                let (queue_1, queue_2) = &*queues
+                    .lock()
+                    .map_err(|_| io::Error::other("FLASH output queue poisoned"))?;
                 read_queue_put(queue_1, OutputSet::Reads(first))?;
                 read_queue_put(queue_2, OutputSet::Reads(second))
             }
@@ -192,14 +197,14 @@ fn reader2_proc(
     let mut first = available.get_avail_read_set();
     let mut second = available.get_avail_read_set();
     let mut singles = unpaired.as_ref().map(|_| available.get_avail_read_set());
-    while load_read_pair(
+    while let Some(kind) = load_record(
         &mut input,
         params,
         &mut first.reads[first.filled],
         &mut second.reads[second.filled],
         &mut line,
     )? {
-        if !second.reads[second.filled].seq.is_empty() {
+        if kind == ReadKind::Pair {
             first.filled += 1;
             second.filled += 1;
             if first.filled == first.reads.len() {
@@ -300,16 +305,23 @@ pub(crate) fn start_readers_and_writers(
         get,
     };
 
+    // A partially started pipeline must not consume stdin or wait for a
+    // producer that never started. Readers wait until all spawns succeeded.
+    let started = Mutex::new(false);
     thread::scope(|scope| {
+        let ready = started.lock().expect("new startup mutex");
         let (combined, combined_rx) = new_read_queue(queue_size);
-        let mut writers =
-            vec![scope.spawn(|| writer_proc(streams.combined, output_params, combined_rx, &pool))];
+        let spawn_writer = |stream, queue| {
+            thread::Builder::new()
+                .spawn_scoped(scope, || writer_proc(stream, output_params, queue, &pool))
+        };
+        let mut writers = vec![spawn_writer(streams.combined, combined_rx)?];
         let uncombined = if let Some(first) = streams.uncombined_1 {
             let (send_1, recv_1) = new_read_queue(queue_size);
-            writers.push(scope.spawn(|| writer_proc(first, output_params, recv_1, &pool)));
+            writers.push(spawn_writer(first, recv_1)?);
             if let Some(second) = streams.uncombined_2 {
                 let (send_2, recv_2) = new_read_queue(queue_size);
-                writers.push(scope.spawn(|| writer_proc(second, output_params, recv_2, &pool)));
+                writers.push(spawn_writer(second, recv_2)?);
                 UncombinedQueues::Separate(Mutex::new((send_1, send_2)))
             } else {
                 UncombinedQueues::Together(send_1)
@@ -324,10 +336,18 @@ pub(crate) fn start_readers_and_writers(
         let input = if let Some(second) = streams.second {
             let (send_1, recv_1) = new_read_queue(queue_size);
             let (send_2, recv_2) = new_read_queue(queue_size);
-            readers.push(
-                scope.spawn(|| reader1_proc(streams.first, input_params, send_1, &pool, progress)),
-            );
-            readers.push(scope.spawn(|| reader1_proc(second, input_params, send_2, &pool, None)));
+            readers.push(thread::Builder::new().spawn_scoped(scope, || {
+                if !started.lock().is_ok_and(|ready| *ready) {
+                    return Ok(());
+                }
+                reader1_proc(streams.first, input_params, send_1, &pool, progress)
+            })?);
+            readers.push(thread::Builder::new().spawn_scoped(scope, || {
+                if !started.lock().is_ok_and(|ready| *ready) {
+                    return Ok(());
+                }
+                reader1_proc(second, input_params, send_2, &pool, None)
+            })?);
             InputQueues::Separate(recv_1, recv_2)
         } else {
             let (send, receive) = new_read_queue(queue_size);
@@ -341,9 +361,12 @@ pub(crate) fn start_readers_and_writers(
             } else {
                 None
             };
-            readers.push(scope.spawn(|| {
+            readers.push(thread::Builder::new().spawn_scoped(scope, || {
+                if !started.lock().is_ok_and(|ready| *ready) {
+                    return Ok(());
+                }
                 reader2_proc(streams.first, input_params, send, unpaired, &pool, progress)
-            }));
+            })?);
             InputQueues::Paired(receive)
         };
         let handle = ReadIoHandle {
@@ -361,9 +384,17 @@ pub(crate) fn start_readers_and_writers(
         }
         let mut stats = FlashStats::default();
         let combined_result = thread::scope(|scope| {
-            let combiners: Vec<_> = (1..threads)
-                .map(|_| scope.spawn(|| combiner_thread_proc(&handle, alg_params)))
-                .collect();
+            // Own the guard inside this scope so a spawn error releases
+            // readers before the scope joins already-running combiners.
+            let mut ready = ready;
+            let combiners = (1..threads)
+                .map(|_| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, || combiner_thread_proc(&handle, alg_params))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            *ready = true;
+            drop(ready);
             let local = combiner_thread_proc(&handle, alg_params);
             let mut result = local.map(|s| stats.flash_stats_combine(&s));
             for worker in combiners {

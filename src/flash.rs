@@ -3,9 +3,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
 #[cfg(feature = "cli")]
 use std::io::IsTerminal;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "cli")]
 use std::process::ExitCode;
@@ -23,6 +23,7 @@ use crate::util::{get_default_num_threads, mkdir_p, Logger};
 #[cfg(feature = "cli")]
 use crate::util_h::PAGER;
 
+const MAX_THREADS: usize = 1024;
 const VERSION_STR: &str = "v1.2.11";
 
 #[derive(Clone, Debug)]
@@ -56,7 +57,7 @@ impl Default for Options {
             interleaved_input: false,
             interleaved_output: false,
             to_stdout: false,
-            threads: get_default_num_threads(),
+            threads: get_default_num_threads().min(MAX_THREADS),
             verbose: true,
         }
     }
@@ -103,8 +104,11 @@ fn hist_stats(hist: &[u64]) -> (u64, std::ops::Range<usize>) {
     (max_freq, start..end)
 }
 
-fn write_hist_file(path: &Path, hist: &[u64], indices: std::ops::Range<usize>) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(path)?);
+fn write_hist_file(output: File, hist: &[u64], indices: std::ops::Range<usize>) -> io::Result<()> {
+    if output.metadata()?.is_file() {
+        output.set_len(0)?;
+    }
+    let mut file = BufWriter::new(output);
     for i in indices {
         let count = hist[i];
         if count != 0 {
@@ -115,12 +119,15 @@ fn write_hist_file(path: &Path, hist: &[u64], indices: std::ops::Range<usize>) -
 }
 
 fn write_histogram_file(
-    path: &Path,
+    output: File,
     hist: &[u64],
     indices: std::ops::Range<usize>,
     max_freq: u64,
 ) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(path)?);
+    if output.metadata()?.is_file() {
+        output.set_len(0)?;
+    }
+    let mut file = BufWriter::new(output);
     let scale = 72.0 / max_freq as f64;
     let stars = [b'*'; 72];
     for i in indices {
@@ -300,6 +307,15 @@ fn output_format_str(
     value
 }
 
+#[derive(Debug)]
+struct DiagnosticConflict;
+impl std::fmt::Display for DiagnosticConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Standard error aliases a data file")
+    }
+}
+impl std::error::Error for DiagnosticConflict {}
+
 fn input_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -322,10 +338,19 @@ fn validate(options: &Options) -> io::Result<()> {
             "Phred offset must be an integer in the range [0, 127]!  Please check option -p.",
         ));
     }
-    if options.threads == 0 || options.threads > (usize::MAX - 30) / 24 {
+    if options.threads == 0 || options.threads > MAX_THREADS {
         return Err(input_error(
-            "Number of threads must be a positive integer!  Please check option -t.",
+            "Number of threads must be between 1 and 1024!  Please check option -t.",
         ));
+    }
+    if options
+        .input_files
+        .iter()
+        .filter(|p| p.as_os_str() == "-")
+        .count()
+        > 1
+    {
+        return Err(input_error("Standard input may only be specified once"));
     }
     let count = options.input_files.len();
     if !(1..=2).contains(&count) {
@@ -364,48 +389,168 @@ fn append_path(stem: &OsStr, extension: &str, suffix: &OsStr) -> PathBuf {
 pub fn run(options: &Options) -> io::Result<FlashStats> {
     let mut log = Logger::default();
     log.to_stderr = options.to_stdout;
-    run_with_logger(options, &log)
+    run_with_logger(options, &log, &[])
 }
 
-fn run_with_logger(options: &Options, log: &Logger) -> io::Result<FlashStats> {
+fn regular_path_matches(path: &Path, stream: &same_file::Handle) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file())
+        && same_file::Handle::from_path(path).is_ok_and(|file| &file == stream)
+}
+
+#[cfg(feature = "cli")]
+fn diagnostic_conflict(args: &[OsString]) -> bool {
+    let Ok(stderr) = same_file::Handle::stderr() else {
+        return true;
+    };
+    stderr.as_file().metadata().is_ok_and(|m| m.is_file())
+        && args.iter().any(|arg| {
+            if arg == "-" {
+                same_file::Handle::stdin().is_ok_and(|input| input == stderr)
+            } else {
+                regular_path_matches(Path::new(arg), &stderr)
+            }
+        })
+}
+
+fn run_with_logger(options: &Options, log: &Logger, warnings: &[String]) -> io::Result<FlashStats> {
     let start_time = Instant::now();
     validate(options)?;
-    let first = InputStream::new_input_stream(&options.input_files[0])?;
-    let second = options
-        .input_files
-        .get(1)
-        .map(|path| InputStream::new_input_stream(path))
-        .transpose()?;
-    mkdir_p(&options.output_directory)?;
     let mut stem = options.output_directory.as_os_str().to_os_string();
-    stem.push("/");
+    if !stem.is_empty() {
+        stem.push("/");
+    }
     stem.push(&options.output_prefix);
     let mixed = options.output_format.read_format_supports_mixed_reads();
-    let out = |extension: &str| {
-        OutputStream::new_output_stream(
-            &append_path(&stem, extension, &options.output_suffix),
-            &options.compression,
-        )
-    };
-    let combined = if options.to_stdout {
-        OutputStream::new_output_stream(Path::new("-"), &options.compression)?
-    } else {
-        out(if mixed {
+    let output = |extension: &str| append_path(&stem, extension, &options.output_suffix);
+    let combined_path = (!options.to_stdout).then(|| {
+        output(if mixed {
             ".readsAndPairs.tab"
         } else {
             ".extendedFrags.fastq"
-        })?
-    };
-    let (uncombined_1, uncombined_2) = if mixed || options.to_stdout {
+        })
+    });
+    let (first_path, second_path) = if mixed || options.to_stdout {
         (None, None)
     } else if options.interleaved_output {
-        (Some(out(".notCombined.fastq")?), None)
+        (Some(output(".notCombined.fastq")), None)
     } else {
         (
-            Some(out(".notCombined_1.fastq")?),
-            Some(out(".notCombined_2.fastq")?),
+            Some(output(".notCombined_1.fastq")),
+            Some(output(".notCombined_2.fastq")),
         )
     };
+    let histogram_paths: Vec<_> = ["", ".innie", ".outie"]
+        .into_iter()
+        .take(if options.to_stdout {
+            0
+        } else if options.combine.allow_outies {
+            3
+        } else {
+            1
+        })
+        .map(|suffix| {
+            (
+                append_path(&stem, ".hist", OsStr::new(suffix)),
+                append_path(&stem, ".histogram", OsStr::new(suffix)),
+            )
+        })
+        .collect();
+    let mut identities = Vec::new();
+    if options.input_files.iter().any(|p| p.as_os_str() == "-") {
+        let stdin = same_file::Handle::stdin()?;
+        if stdin.as_file().metadata().is_ok_and(|m| m.is_file()) {
+            identities.push(stdin);
+        }
+    }
+    let regular =
+        |stream: &same_file::Handle| stream.as_file().metadata().is_ok_and(|m| m.is_file());
+    let stderr = same_file::Handle::stderr().ok().filter(regular);
+    let stdout = same_file::Handle::stdout().ok().filter(regular);
+    let conflict = || io::Error::new(io::ErrorKind::InvalidInput, DiagnosticConflict);
+    // An error opening either mate must not send a diagnostic into the
+    // other mate, even if it hasn't been opened yet. Never reopen FIFOs.
+    if let Some(log_file) = &stderr {
+        if (options.to_stdout && stdout.as_ref() == Some(log_file))
+            || identities.contains(log_file)
+            || options
+                .input_files
+                .iter()
+                .chain(combined_path.iter())
+                .chain(first_path.iter())
+                .chain(second_path.iter())
+                .chain(histogram_paths.iter().flat_map(|(a, b)| [a, b]))
+                .any(|path| path.as_os_str() != "-" && regular_path_matches(path, log_file))
+        {
+            return Err(conflict());
+        }
+    }
+    let mut open_input = |path: &Path| {
+        let stream = InputStream::open(path, &mut identities);
+        if stderr.as_ref().is_some_and(|id| identities.contains(id)) {
+            return Err(conflict());
+        }
+        stream
+    };
+    let first = open_input(&options.input_files[0])?;
+    let second = options
+        .input_files
+        .get(1)
+        .map(|p| open_input(p))
+        .transpose()?;
+    if let Some(stdout) = stdout {
+        if identities.contains(&stdout) {
+            return Err(input_error("Standard output aliases an input file"));
+        }
+        identities.push(stdout);
+    }
+    mkdir_p(&options.output_directory)?;
+    // Open without truncation. Compare actual file identities (including
+    // hard links) before writing to any of the destinations.
+    let mut checked = |path: &Path| -> io::Result<File> {
+        let file = crate::iostream::output_file(path)
+            .map_err(|e| crate::util::context(e, "Error opening", &path.to_string_lossy()))?;
+        if file.metadata()?.is_file() {
+            let id = same_file::Handle::from_file(file.try_clone()?)?;
+            if stderr.as_ref() == Some(&id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    DiagnosticConflict,
+                ));
+            }
+            if identities.contains(&id) {
+                return Err(input_error(format!(
+                    "Output aliases an input or another output: {}",
+                    path.display()
+                )));
+            }
+            identities.push(id);
+        }
+        Ok(file)
+    };
+    let mut prepare = |path: PathBuf| -> io::Result<_> {
+        let file = checked(&path)?;
+        Ok((path, Some(file)))
+    };
+    let combined = match combined_path {
+        Some(path) => prepare(path)?,
+        None => (PathBuf::from("-"), None),
+    };
+    let uncombined_1 = first_path.map(&mut prepare).transpose()?;
+    let uncombined_2 = second_path.map(prepare).transpose()?;
+    let mut hist_files = Vec::new();
+    for (raw, visual) in histogram_paths {
+        hist_files.push((checked(&raw)?, checked(&visual)?));
+    }
+    drop(identities);
+    for message in warnings {
+        log.warning(message);
+    }
+    let stream = |(path, file): (PathBuf, Option<File>)| {
+        OutputStream::from_file(&path, file, &options.compression)
+    };
+    let combined = stream(combined)?;
+    let uncombined_1 = uncombined_1.map(stream).transpose()?;
+    let uncombined_2 = uncombined_2.map(stream).transpose()?;
 
     let streams = Streams {
         first,
@@ -443,20 +588,11 @@ fn run_with_logger(options: &Options, log: &Logger) -> io::Result<FlashStats> {
         } else {
             &stats.innie_lens
         };
-        let histograms = [
-            ("", all_lens),
-            (".innie", &stats.innie_lens),
-            (".outie", &stats.outie_lens),
-        ];
-        for (suffix, hist) in histograms
-            .into_iter()
-            .take(if options.combine.allow_outies { 3 } else { 1 })
-        {
+        let histograms = [all_lens, &stats.innie_lens, &stats.outie_lens];
+        for (hist, (raw, visual)) in histograms.into_iter().zip(hist_files) {
             let (max_freq, indices) = hist_stats(hist);
-            let raw = append_path(&stem, ".hist", OsStr::new(suffix));
-            let visual = append_path(&stem, ".histogram", OsStr::new(suffix));
-            write_hist_file(&raw, hist, indices.clone())?;
-            write_histogram_file(&visual, hist, indices, max_freq)?;
+            write_hist_file(raw, hist, indices.clone())?;
+            write_histogram_file(visual, hist, indices, max_freq)?;
         }
     }
     warn_about_long_overlaps(&stats, options.combine.max_overlap, log);
@@ -578,24 +714,29 @@ fn print_stats(stats: &FlashStats, allow_outies: bool, log: &Logger) {
 }
 
 #[cfg(feature = "cli")]
-fn usage(argv0: &OsStr) {
-    print!("{}", include_str!("help.txt"));
+fn usage(argv0: &OsStr) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(include_bytes!("help.txt"))?;
     if io::stdout().is_terminal() {
-        println!(
+        writeln!(
+            out,
             "\nRun `{} --help | {PAGER}' to prevent this text from scrolling by.",
             argv0.to_string_lossy()
-        );
+        )?;
     }
+    out.flush()
 }
 
 #[cfg(feature = "cli")]
 fn usage_short(argv0: &OsStr) {
-    eprintln!("Usage: flash [OPTIONS] MATES_1.FASTQ MATES_2.FASTQ\nRun `{} --help | {PAGER}' for more information.", argv0.to_string_lossy());
+    let _ = writeln!(io::stderr().lock(),"Usage: flash [OPTIONS] MATES_1.FASTQ MATES_2.FASTQ\nRun `{} --help | {PAGER}' for more information.", argv0.to_string_lossy());
 }
 
 #[cfg(feature = "cli")]
-fn version() {
-    print!("{}", include_str!("version.txt"));
+fn version() -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(include_bytes!("version.txt"))?;
+    out.flush()
 }
 
 #[derive(Debug)]
@@ -772,7 +913,11 @@ fn output_suffix(value: &OsStr) -> OsString {
 }
 
 #[cfg(feature = "cli")]
-fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
+fn parse_args(
+    args: &[OsString],
+    log: &mut Logger,
+    warnings: &mut Vec<String>,
+) -> Result<Action, ArgError> {
     let mut opts = Opts {
         args: args.iter(),
         short: &[],
@@ -802,11 +947,11 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
             }
             'x' => {
                 const MESSAGE: &str = "Max mismatch density must be a number in the interval [0, 1]! Please check option -x.";
-                let density = parse_number::<f64>(value, MESSAGE)? as f32;
+                let density = parse_number::<f64>(value, MESSAGE)?;
                 if !(0.0..=1.0).contains(&density) {
                     return Err(input_error(MESSAGE).into());
                 }
-                options.combine.max_mismatch_density = density;
+                options.combine.max_mismatch_density = density as f32;
             }
             'O' => options.combine.allow_outies = true,
             'k' => options.combine.cap_mismatch_quals = true,
@@ -817,7 +962,7 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
                     return Err(input_error(MESSAGE).into());
                 }
                 if offset != 33 && offset != 64 {
-                    log.warning("Phred offset is usually either 64 (for earlier Illumina data) or 33 (for Sanger and later Illumina data).");
+                    warnings.push("Phred offset is usually either 64 (for earlier Illumina data) or 33 (for Sanger and later Illumina data).".into());
                 }
                 options.input_format.phred_offset = offset;
                 options.output_format.phred_offset = offset;
@@ -864,15 +1009,25 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
             'P' => {
                 options.output_suffix = output_suffix(value);
                 options.compression = OutCompressionType::Filter {
-                    program: value.to_string_lossy().into_owned(),
+                    program: value
+                        .to_str()
+                        .ok_or_else(|| input_error("Compression program must be UTF-8"))?
+                        .to_owned(),
                     args: String::new(),
                 };
             }
-            'A' => compressor_args = format!("{} -c -", value.to_string_lossy()),
+            'A' => {
+                compressor_args = format!(
+                    "{} -c -",
+                    value
+                        .to_str()
+                        .ok_or_else(|| input_error("Compression arguments must be UTF-8"))?
+                )
+            }
             'S' => options.output_suffix = output_suffix(value),
             't' => {
                 const MESSAGE: &str =
-                    "Number of threads must be a positive integer!  Please check option -t.";
+                    "Number of threads must be between 1 and 1024!  Please check option -t.";
                 options.threads = parse_number::<u32>(value, MESSAGE)? as usize;
                 if options.threads == 0 {
                     return Err(input_error(MESSAGE).into());
@@ -899,7 +1054,7 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
                     'f' => "--fragment-len (-f) has no effect when --max-overlap (-M) is\nalso specified!".into(),
                     _ => format!("--{name} (-{short}) has no effect when --max-overlap\n(-M) is also specified!"),
                 };
-                log.warning(message);
+                warnings.push(message);
             }
         }
     } else {
@@ -907,7 +1062,7 @@ fn parse_args(args: &[OsString], log: &mut Logger) -> Result<Action, ArgError> {
         let maximum = (2.0 * read as f64 - fragment as f64 + 2.5 * deviation as f64) as i32;
         let count = size_specified.into_iter().filter(|&flag| flag).count();
         if count == 1 || count == 2 {
-            log.warning(format!(
+            warnings.push(format!(
                 "You specified at least one, but not all, of --read-len (-r),\n--fragment-len (-f), and --fragment-len-stddev (-s).  FLASH is using\nread_len={read}, fragment_len={fragment}, and fragment_len_stddev={deviation} to compute\nmax_overlap={maximum}.  If this is not correct for your data you must either specify\nall these options or specify --max-overlap (-M)."
             ));
         }
@@ -935,24 +1090,49 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let argv0 = args.next().unwrap_or_else(|| "flash".into());
     let args: Vec<_> = args.collect();
     let mut log = Logger::default();
-    match parse_args(&args, &mut log) {
-        Ok(Action::Help) => usage(&argv0),
-        Ok(Action::Version) => version(),
+    let mut warnings = Vec::new();
+    match parse_args(&args, &mut log, &mut warnings) {
+        Ok(action @ (Action::Help | Action::Version)) => {
+            let result = if matches!(action, Action::Help) {
+                usage(&argv0)
+            } else {
+                version()
+            };
+            if result.is_err() {
+                return ExitCode::FAILURE;
+            }
+        }
         Ok(Action::Run(options)) => {
-            if let Err(error) = run_with_logger(&options, &log) {
-                log.fatal_error(error);
+            if let Err(error) = run_with_logger(&options, &log, &warnings) {
+                if !error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<DiagnosticConflict>())
+                {
+                    log.to_stderr = true;
+                    log.fatal_error(error);
+                }
                 return ExitCode::FAILURE;
             }
         }
         Err(ArgError::Usage(message)) => {
+            if diagnostic_conflict(&args) {
+                return ExitCode::from(2);
+            }
             if !message.is_empty() {
-                eprintln!("{}: {message}", argv0.to_string_lossy());
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "{}: {message}",
+                    argv0.to_string_lossy()
+                );
             }
             usage_short(&argv0);
             return ExitCode::from(2);
         }
         Err(ArgError::Invalid(error)) => {
-            log.fatal_error(error);
+            if !diagnostic_conflict(&args) {
+                log.to_stderr = true;
+                log.fatal_error(error);
+            }
             return ExitCode::FAILURE;
         }
     }

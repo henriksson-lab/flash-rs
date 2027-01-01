@@ -4,6 +4,7 @@ A Rust translation of [FLASH v1.2.11](https://github.com/ebiggers/flash/tree/304
 (`304e456`) for stitching overlapping paired-end reads. The package provides
 the `flash` executable and library.
 
+* 2027-01-01 — Hardened input parsing, quality scoring, worker startup and file handling. The crate version moves from 1.2.11 to 0.2.12 to follow the translation series. The CLI continues to identify the upstream algorithm as FLASH v1.2.11.
 * 2026-12-13 — Moved out of the Shovill workspace into a standalone Cargo package.
 
 ## This is an LLM-mediated faithful translation, not the original code
@@ -73,15 +74,46 @@ fn merge(first: &Read, mut second: Read, config: &CombineParams) -> Option<Read>
 | `util.c` | `src/util.rs` |
 | `util.h` | `src/util_h.rs` |
 
-The algorithm retains the upstream overlap traversal, floating-point scoring, tie breaks, and consensus rules. The SSE2 mismatch tally and its batch sizes are used on x86 targets with SSE2 enabled. Other targets use the scalar tally and the corresponding batch sizes. Scalar quality comparisons follow the target C ABI's signedness for `char`.
+The overlap search follows the C traversal and tie breaks. Quality scores are
+unsigned and mismatch totals use 64 bits. On x86 the implementation checks
+SSE2 support at runtime and falls back to scalar code when unavailable.
+Invalid lengths or overlap settings return `NotCombined` and leave the
+previous output intact.
+
+Output files are checked against inputs and one another before truncation.
+Use distinct paths for data, histograms and redirected logs. Output is streamed,
+so a later error can leave partial files. External compression programs and
+arguments use shell syntax and must come from a trusted source.
 
 The combiner keeps separate batches for recycled input reads, uncombined mates, and combined reads. It reuses the storage of up to two emptied input batch pairs, as in C. The I/O layer uses Rust ownership and bounded channels for the readers and writers. The reusable read-set pool is allocated on demand, and the default worker count uses Rust's available parallelism. The gzip reader accepts concatenated members and ignores non-gzip bytes following the last complete member. Compression bytes and system error messages can differ from C.
 
 `src/lib.rs` and `src/bin/flash.rs` are Cargo entry points.
 
+## Benchmark
+
+On 2027-01-01 on a shared Linux x86-64 host, Rust used less CPU time and
+more peak memory than C. Six workers gave no wall-time improvement for
+Rust on this small fixture.
+
+| Build | Workers | Wall (s) | CPU (s) | Peak RSS (KiB) |
+|---|---:|---:|---:|---:|
+| C | 1 | 3.76 | 7.94 | 2,240 |
+| Rust | 1 | 0.53 | 2.19 | 4,800 |
+| C | 6 | 1.06 | 4.61 | 7,040 |
+| Rust | 6 | 0.61 | 3.27 | 13,760 |
+
+For 49,184 synthetic pairs, repeat the bytes of each of the first two files
+from `fixture()` in `tests/upstream_conformance.py` 32 times. Compare upstream
+`make` and `cargo build --release --locked --features cli` with
+`-q -t WORKERS -m20 -M165 -z -d OUT FIRST SECOND`. GNU time measured three
+runs per configuration. Times are medians (CPU includes user and system time)
+and RSS is the maximum. Decompressed results matched, allowing for record
+order with six workers.
+
 ## Verification
 
-[Tests and upstream comparisons](VERIFICATION.md)
+See [tests and upstream comparisons](VERIFICATION.md),
+[upstream bugs](UPSTREAM_BUGS.md) and [implementation differences](DEVIATIONS.md).
 
 ## Citing
 

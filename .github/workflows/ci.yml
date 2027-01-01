@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-  pull_request:
 
 permissions:
   contents: read
@@ -25,3 +24,5 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --features cli --release --locked
       - run: cargo +stable test --features cli --release --locked
+      - if: runner.os == 'Linux'
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings

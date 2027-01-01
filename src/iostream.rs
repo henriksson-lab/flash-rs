@@ -24,14 +24,6 @@ fn find_delim(buffer: &[u8], delims: &[u8]) -> Option<usize> {
     }
 }
 
-fn input_fd_open(path: &Path) -> io::Result<Box<dyn Read + Send>> {
-    if string_is_hyphen(path) {
-        Ok(Box::new(io::stdin()))
-    } else {
-        Ok(Box::new(File::open(path)?))
-    }
-}
-
 fn select_input_stream_ops(input: &mut (impl Read + ?Sized)) -> io::Result<([u8; 2], usize, bool)> {
     let mut magic = [0; 2];
     let mut used = 0;
@@ -88,9 +80,20 @@ pub struct InputStream {
 
 impl InputStream {
     pub fn new_input_stream(path: &Path) -> io::Result<Self> {
+        Self::open(path, &mut Vec::new())
+    }
+
+    pub(crate) fn open(path: &Path, inputs: &mut Vec<same_file::Handle>) -> io::Result<Self> {
         let name = path.to_string_lossy().into_owned();
-        let mut input =
-            input_fd_open(path).map_err(|error| context(error, "Error opening", &name))?;
+        let mut input: Box<dyn Read + Send> = if string_is_hyphen(path) {
+            Box::new(io::stdin())
+        } else {
+            let file = File::open(path).map_err(|error| context(error, "Error opening", &name))?;
+            if file.metadata()?.is_file() {
+                inputs.push(same_file::Handle::from_file(file.try_clone()?)?);
+            }
+            Box::new(file)
+        };
         let (magic, used, gzip) = select_input_stream_ops(&mut *input)
             .map_err(|error| context(error, "Error reading", &name))?;
         let reader = if gzip {
@@ -127,7 +130,8 @@ impl InputStream {
             if needed > line.capacity() {
                 // FLASH grows each line buffer by 1.5x with a 128-byte floor.
                 let reserve = (line.capacity() + line.capacity() / 2).max(needed).max(128);
-                line.reserve_exact(reserve - line.len());
+                line.try_reserve_exact(reserve - line.len())
+                    .map_err(io::Error::other)?;
             }
             line.extend_from_slice(&buffer[..take]);
             self.reader.consume(take);
@@ -142,9 +146,9 @@ impl InputStream {
     }
 }
 
-fn output_file(path: &Path) -> io::Result<File> {
+pub(crate) fn output_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -153,15 +157,18 @@ fn output_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn output_fd_open(path: &Path) -> io::Result<Box<dyn Write + Send>> {
-    if string_is_hyphen(path) {
-        Ok(Box::new(io::stdout()))
-    } else {
-        Ok(Box::new(output_file(path)?))
+fn output_fd_open(file: Option<File>) -> Box<dyn Write + Send> {
+    match file {
+        Some(file) => Box::new(file),
+        None => Box::new(io::stdout()),
     }
 }
 
-fn output_filter_open(path: &Path, program: &str, args: &str) -> io::Result<(Child, ChildStdin)> {
+fn output_filter_open(
+    file: Option<File>,
+    program: &str,
+    args: &str,
+) -> io::Result<(Child, ChildStdin)> {
     // Program and arguments have the shell syntax of the FLASH options.
     // The destination is opened directly and never becomes shell text.
     let mut command = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
@@ -169,8 +176,8 @@ fn output_filter_open(path: &Path, program: &str, args: &str) -> io::Result<(Chi
         .arg(if cfg!(windows) { "/C" } else { "-c" })
         .arg(format!("{program} {args}"));
     command.stdin(Stdio::piped());
-    if !string_is_hyphen(path) {
-        command.stdout(output_file(path)?);
+    if let Some(file) = file {
+        command.stdout(file);
     }
     let mut child = command.spawn()?;
     let pipe = child.stdin.take().expect("compressor has piped stdin");
@@ -180,11 +187,11 @@ fn output_filter_open(path: &Path, program: &str, args: &str) -> io::Result<(Chi
 type BufferedWriter = BufWriter<Box<dyn Write + Send>>;
 type GzipWriter = GzEncoder<BufferedWriter>;
 
-fn output_gzfile_open(path: &Path) -> io::Result<GzipWriter> {
-    Ok(GzEncoder::new(
-        BufWriter::with_capacity(IOSTREAM_BUFSIZE, output_fd_open(path)?),
+fn output_gzfile_open(file: Option<File>) -> GzipWriter {
+    GzEncoder::new(
+        BufWriter::with_capacity(IOSTREAM_BUFSIZE, output_fd_open(file)),
         Compression::default(),
-    ))
+    )
 }
 
 struct FilterWriter {
@@ -232,15 +239,34 @@ pub struct OutputStream {
 impl OutputStream {
     pub fn new_output_stream(path: &Path, compression: &OutCompressionType) -> io::Result<Self> {
         let name = path.to_string_lossy().into_owned();
+        let file = if string_is_hyphen(path) {
+            None
+        } else {
+            Some(output_file(path).map_err(|e| context(e, "Error opening", &name))?)
+        };
+        Self::from_file(path, file, compression)
+    }
+
+    pub(crate) fn from_file(
+        path: &Path,
+        file: Option<File>,
+        compression: &OutCompressionType,
+    ) -> io::Result<Self> {
+        if let Some(ref file) = file {
+            if file.metadata()?.is_file() {
+                file.set_len(0)?;
+            }
+        }
+        let name = path.to_string_lossy().into_owned();
         let select_output_stream_ops = || -> io::Result<OutputWriter> {
             Ok(match compression {
                 OutCompressionType::None => OutputWriter::Plain(BufWriter::with_capacity(
                     IOSTREAM_BUFSIZE,
-                    output_fd_open(path)?,
+                    output_fd_open(file),
                 )),
-                OutCompressionType::Gzip => OutputWriter::Gzip(Box::new(output_gzfile_open(path)?)),
+                OutCompressionType::Gzip => OutputWriter::Gzip(Box::new(output_gzfile_open(file))),
                 OutCompressionType::Filter { program, args } => {
-                    let (child, input) = output_filter_open(path, program, args)?;
+                    let (child, input) = output_filter_open(file, program, args)?;
                     OutputWriter::Filter(FilterWriter {
                         child,
                         writer: Some(BufWriter::with_capacity(IOSTREAM_BUFSIZE, input)),
